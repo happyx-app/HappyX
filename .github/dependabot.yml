@@ -1,0 +1,8 @@
+# Keeps the submodules (Api, Bot, Web, Admin) on their latest main: once a week Dependabot opens a
+# pull request moving each one that fell behind.
+version: 2
+updates:
+  - package-ecosystem: gitsubmodule
+    directory: /
+    schedule:
+      interval: weekly
