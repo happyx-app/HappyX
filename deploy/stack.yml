@@ -39,6 +39,9 @@ services:
       ADMIN_KEY_HASH: ${ADMIN_KEY_HASH:-}
       ADMIN_ADDR: ":8081"
       BACKUP_DIR: /backups
+      # Called every minute while the database answers and the bot is calling in, so a monitor
+      # outside the NAS alerts when the calls stop (README: Monitoring). Off when empty.
+      HEARTBEAT_URL: ${HEARTBEAT_URL:-}
     volumes:
       # Read only, so the admin dashboard can list the latest backups.
       - ${BACKUP_DIR:-db_backups}:/backups:ro
@@ -79,6 +82,7 @@ services:
     environment:
       API_URL: http://api:8081
       ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      ADMIN_HOSTNAMES: ${ADMIN_HOSTNAMES:-}
     ports:
       - "${ADMIN_PORT:-8090}:8080"
     depends_on:
@@ -103,6 +107,101 @@ services:
       db:
         condition: service_healthy
 
+  # Copies the backups off the NAS, encrypted with OFFSITE_PASSWORD, so a broken disk, a theft or
+  # a fire doesn't take them with the data. Off until OFFSITE_REPOSITORY is set. Every 6 hours it
+  # sends the backups folder (restic only uploads what changed), keeps 7 daily, 8 weekly and 12
+  # monthly snapshots, reads back 5% of the stored data and checks the newest dump unpacks from
+  # the copy. Then it calls OFFSITE_HEARTBEAT_URL, so a monitor alerts when copies stop.
+  offsite:
+    image: restic/restic:0.20.0
+    restart: unless-stopped
+    environment:
+      RESTIC_REPOSITORY: ${OFFSITE_REPOSITORY:-}
+      RESTIC_PASSWORD: ${OFFSITE_PASSWORD:-}
+      AWS_ACCESS_KEY_ID: ${OFFSITE_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${OFFSITE_SECRET_ACCESS_KEY:-}
+      HEARTBEAT_URL: ${OFFSITE_HEARTBEAT_URL:-}
+    volumes:
+      - ${BACKUP_DIR:-db_backups}:/backups:ro
+      - offsite_cache:/root/.cache/restic
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        if [ -z "$${RESTIC_REPOSITORY}" ]; then
+          echo "offsite: off (set OFFSITE_REPOSITORY to copy the backups off the NAS)"
+          exec sleep infinity
+        fi
+        [ -n "$${RESTIC_PASSWORD}" ] || { echo "offsite: OFFSITE_PASSWORD is required"; exit 1; }
+        restic cat config >/dev/null 2>&1 || restic init
+        copy() {
+          newest=$$(find /backups/daily -type f -name '*.sql.gz' | sort | tail -n 1)
+          [ -n "$${newest}" ] || { echo "offsite: no backup yet"; return 1; }
+          restic backup --quiet --host happyx --tag happyx /backups
+          restic forget --quiet --host happyx --keep-daily 7 --keep-weekly 8 --keep-monthly 12 --prune
+          restic check --read-data-subset=5%
+          restic dump --host happyx latest "$${newest}" | gzip -t
+          echo "offsite: copied, $${newest} unpacks from the copy"
+          if [ -n "$${HEARTBEAT_URL}" ]; then wget -q -T 15 -O /dev/null "$${HEARTBEAT_URL}" || echo "offsite: heartbeat not sent"; fi
+        }
+        while true; do
+          if copy; then sleep 21600; else echo "offsite: failed, trying again in an hour"; sleep 3600; fi
+        done
+    depends_on:
+      - backup
+
+  # Restores the newest backup into a throwaway database (in memory, inside this container) once a
+  # week and checks it holds the schema and the servers, so a backup that can't be restored shows
+  # up before it's needed. Then it calls RESTORE_TEST_HEARTBEAT_URL.
+  restore-test:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      HEARTBEAT_URL: ${RESTORE_TEST_HEARTBEAT_URL:-}
+    volumes:
+      - ${BACKUP_DIR:-db_backups}:/backups:ro
+    tmpfs:
+      - /restore-test
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        pg=/restore-test/data
+        q() { PGOPTIONS='-c client_min_messages=warning' psql -h /restore-test -U postgres -v ON_ERROR_STOP=1 -qtA "$$@"; }
+        test_restore() {
+          newest=$$(find /backups/daily -type f -name '*.sql.gz' | sort | tail -n 1)
+          [ -n "$${newest}" ] || { echo "restore-test: no backup yet"; return 1; }
+          chown postgres /restore-test
+          [ -s "$${pg}/PG_VERSION" ] || gosu postgres initdb -D "$${pg}" -A trust -U postgres -E UTF8 --locale=C >/dev/null
+          gosu postgres pg_ctl -D "$${pg}" -o "-k /restore-test -c listen_addresses=''" -w -l /restore-test/log start >/dev/null
+          ok=0
+          # As the README restores: the happyx role, an empty public schema, then the dump.
+          if q -c 'DROP DATABASE IF EXISTS happyx' -c 'DROP ROLE IF EXISTS happyx' \
+            && q -c 'CREATE ROLE happyx' -c 'CREATE DATABASE happyx OWNER happyx' \
+            && q -d happyx -c 'DROP SCHEMA public CASCADE' -c 'CREATE SCHEMA public AUTHORIZATION happyx' \
+            && gunzip -c "$${newest}" | q -d happyx >/dev/null; then
+            version=$$(q -d happyx -c 'SELECT version FROM schema_migrations WHERE NOT dirty')
+            guilds=$$(q -d happyx -c 'SELECT count(*) FROM guilds')
+            if [ -n "$${version}" ]; then
+              echo "restore-test: $${newest} restores: migration $${version}, $${guilds} servers"
+              ok=1
+            else
+              echo "restore-test: $${newest} restored without a clean migration version"
+            fi
+          else
+            echo "restore-test: $${newest} doesn't restore"
+          fi
+          q -c 'DROP DATABASE IF EXISTS happyx' || true
+          gosu postgres pg_ctl -D "$${pg}" -m fast -w stop >/dev/null
+          [ "$${ok}" = 1 ] || return 1
+          if [ -n "$${HEARTBEAT_URL}" ]; then wget -q -T 15 -O /dev/null "$${HEARTBEAT_URL}" || echo "restore-test: heartbeat not sent"; fi
+        }
+        sleep "$${FIRST_WAIT:-600}" # let the stack settle and the first backup run
+        while true; do
+          if test_restore; then sleep 604800; else echo "restore-test: failed, trying again in a day"; sleep 86400; fi
+        done
+    depends_on:
+      - backup
+
 volumes:
   db_data_pg18:
   db_backups:
+  offsite_cache:

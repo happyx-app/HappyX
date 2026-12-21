@@ -284,6 +284,13 @@ Upgrading from an older stack? See [UPGRADING.md](UPGRADING.md).
 | `API_PORT` | | Host port for the API, bound to 127.0.0.1 only (default 8083) |
 | `BACKUP_DIR` | | Host folder for backups (default: the `db_backups` volume; `chown -R 999:999` it). The API reads it, read only, to show the latest backups in the admin dashboard |
 | `TZ` | | Timezone of the nightly backup schedule and file names (default `UTC`) |
+| `ADMIN_HOSTNAMES` | | Names, besides `localhost` and IP addresses, the admin dashboard answers to, separated by spaces (e.g. `nas.local`). Any other name is refused |
+| `HEARTBEAT_URL` | | Called every minute while HappyX is up: see [Monitoring](#monitoring) |
+| `OFFSITE_REPOSITORY` | for off-site copies | Where the encrypted copies of the backups go, as a [restic repository](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html), e.g. `s3:https://<account>.r2.cloudflarestorage.com/happyx-backups`. Off when empty |
+| `OFFSITE_PASSWORD` | for off-site copies | Encrypts the copies: `openssl rand -hex 32`. **Keep it outside the NAS too**: without it the copies can't be read |
+| `OFFSITE_ACCESS_KEY_ID`, `OFFSITE_SECRET_ACCESS_KEY` | for S3 | The bucket's access key |
+| `OFFSITE_HEARTBEAT_URL` | | Called after each off-site copy that checked out |
+| `RESTORE_TEST_HEARTBEAT_URL` | | Called after each weekly restore test that passed |
 
 To make an API key and its hash:
 
@@ -297,12 +304,43 @@ Give the key to the client (`BOT_API_KEY`) and put only the hash in `API_KEY_HAS
 ### Backups
 
 Every night the `backup` service dumps the database, keeping 7 daily, 4 weekly and 6 monthly
-copies. To restore one (this replaces the current data):
+copies. Those stay on the NAS, so two more services look after them:
+
+- **`offsite`** copies the backups folder off the NAS every 6 hours with
+  [restic](https://restic.net), encrypted with `OFFSITE_PASSWORD`, keeping 7 daily, 8 weekly and
+  12 monthly snapshots. After each copy it reads back 5% of what is stored and unpacks the newest
+  dump from the copy. It's off until `OFFSITE_REPOSITORY` is set. Any S3 bucket works; a
+  Cloudflare R2 bucket costs nothing at this size: create the bucket and an R2 API token with
+  write access to it, then set `OFFSITE_REPOSITORY=s3:https://<account id>.r2.cloudflarestorage.com/<bucket>`
+  and the token's key in `OFFSITE_ACCESS_KEY_ID` and `OFFSITE_SECRET_ACCESS_KEY`.
+- **`restore-test`** restores the newest dump once a week into a throwaway database inside its
+  own container and checks it has the schema and the servers. Its log says
+  `restore-test: … restores: migration N, M servers`, or why it failed.
+
+To get a copy back from off the NAS (on any machine with Docker):
+
+```sh
+docker run --rm -e RESTIC_REPOSITORY=… -e RESTIC_PASSWORD=… -e AWS_ACCESS_KEY_ID=… -e AWS_SECRET_ACCESS_KEY=… \
+  -v "$PWD/restored:/restored" restic/restic:0.20.0 restore latest --target /restored
+```
+
+The dumps are then in `restored/backups/daily/`. To restore one (this replaces the current data):
 
 ```sh
 docker exec -i <db container> psql -U happyx -d happyx -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;'
 gunzip -c <backup>.sql.gz | docker exec -i <db container> psql -U happyx -d happyx
 ```
+
+### Monitoring
+
+Nothing on the NAS can tell you the NAS is down, so HappyX tells a service outside it that it is
+up instead, and that service alerts you when it stops hearing from it. Make a free check on
+[healthchecks.io](https://healthchecks.io) (or a push monitor in Uptime Kuma, Better Stack…) with
+a period of 1 minute and a grace time of 10, and set its ping URL as `HEARTBEAT_URL`. The API
+calls it every minute while it reaches the database and the bot called in the last 5 minutes, so
+you hear when the bot, the API, the database, the NAS or its connection stops. Give
+`OFFSITE_HEARTBEAT_URL` (period 6 hours) and `RESTORE_TEST_HEARTBEAT_URL` (period 1 week) checks
+of their own to hear when the copies or the restore tests stop passing.
 
 ## Run it locally
 
